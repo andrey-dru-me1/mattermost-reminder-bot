@@ -60,10 +60,20 @@ func (rm *defaultRemindManager) GetReminds() []models.Remind {
 
 func (rm *defaultRemindManager) CompleteReminds(ids ...int64) {
 	for _, id := range ids {
-		if complete, ok := rm.completes.Get(id); ok {
-			complete <- true
-			rm.reminds.Delete(id)
-		}
+		func(id int64) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Warn().
+						Int64("id", id).
+						Msg("complete on closed complete channel, cleaning up remind")
+					rm.reminds.Delete(id)
+				}
+			}()
+			if complete, ok := rm.completes.Get(id); ok {
+				complete <- true
+				rm.reminds.Delete(id)
+			}
+		}(id)
 	}
 }
 

@@ -3,7 +3,11 @@ package app
 import (
 	"database/sql"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/andrey-dru-me1/mattermost-reminder-bot/reminder/internal/rman"
@@ -13,6 +17,7 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	mmysql "github.com/golang-migrate/migrate/v4/database/mysql"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/rs/zerolog/log"
 )
 
 type TriggeredReminder struct {
@@ -21,9 +26,71 @@ type TriggeredReminder struct {
 }
 
 type Application struct {
-	Db              *sql.DB
-	RemindManager   rman.RemindManager
-	DefaultLocation *time.Location
+	Db               *sql.DB
+	RemindManager    rman.RemindManager
+	DefaultLocation  *time.Location
+	HookBaseURL      string
+	DeliveryInterval time.Duration
+	HookClient       *http.Client
+
+	deliveryMu      sync.Mutex
+	skipMu          sync.Mutex
+	skipLogged      map[int64]bool
+	lastDeliveryRun atomic.Int64
+}
+
+func (a *Application) TryLockDelivery() bool {
+	return a.deliveryMu.TryLock()
+}
+
+func (a *Application) LockDelivery() {
+	a.deliveryMu.Lock()
+}
+
+func (a *Application) UnlockDelivery() {
+	a.deliveryMu.Unlock()
+}
+
+func (a *Application) MarkSkipLogged(id int64) bool {
+	a.skipMu.Lock()
+	defer a.skipMu.Unlock()
+	if a.skipLogged == nil {
+		a.skipLogged = make(map[int64]bool)
+	}
+	if a.skipLogged[id] {
+		return false
+	}
+	a.skipLogged[id] = true
+	return true
+}
+
+func (a *Application) ClearSkipLogged(id int64) {
+	a.skipMu.Lock()
+	defer a.skipMu.Unlock()
+	delete(a.skipLogged, id)
+}
+
+func (a *Application) SetLastDeliveryRun(t time.Time) {
+	a.lastDeliveryRun.Store(t.UnixNano())
+}
+
+func (a *Application) LastDeliveryRun() time.Time {
+	return time.Unix(0, a.lastDeliveryRun.Load())
+}
+
+func parseDeliveryInterval() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("DELIVERY_INTERVAL"))
+	if raw == "" {
+		return time.Minute
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		log.Warn().
+			Str("DELIVERY_INTERVAL", raw).
+			Msg("Invalid DELIVERY_INTERVAL, using default value: 1m")
+		return time.Minute
+	}
+	return d
 }
 
 func SetupApplication() (*Application, error) {
@@ -47,11 +114,17 @@ func SetupApplication() (*Application, error) {
 		return nil, err
 	}
 
-	return &Application{
-		Db:              db,
-		RemindManager:   rman,
-		DefaultLocation: loc,
-	}, nil
+	application := &Application{
+		Db:               db,
+		RemindManager:    rman,
+		DefaultLocation:  loc,
+		HookBaseURL:      strings.TrimRight(os.Getenv("MM_HOOK_BASE"), "/"),
+		DeliveryInterval: parseDeliveryInterval(),
+		HookClient:       &http.Client{Timeout: 15 * time.Second},
+		skipLogged:       make(map[int64]bool),
+	}
+	application.SetLastDeliveryRun(time.Now())
+	return application, nil
 }
 
 func runMigrations(db *sql.DB) error {
