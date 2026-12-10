@@ -7,7 +7,7 @@ import (
 	"github.com/andrey-dru-me1/mattermost-reminder-bot/reminder/models"
 )
 
-func GetChannels(db *sql.DB) ([]models.Channel, error) {
+func GetChannels(db *sql.DB, dialect Dialect) ([]models.Channel, error) {
 	rows, err := db.Query(`SELECT name, time_zone FROM channels`)
 	if err != nil {
 		return nil, fmt.Errorf("get channels: execute query: %w", err)
@@ -28,9 +28,9 @@ func GetChannels(db *sql.DB) ([]models.Channel, error) {
 	return channels, nil
 }
 
-func GetChannel(db *sql.DB, name string) (*models.Channel, error) {
+func GetChannel(db *sql.DB, dialect Dialect, name string) (*models.Channel, error) {
 	row := db.QueryRow(
-		`SELECT name, time_zone FROM channels WHERE name = ?`,
+		dialect.Rebind(`SELECT name, time_zone FROM channels WHERE name = ?`),
 		name,
 	)
 
@@ -42,24 +42,32 @@ func GetChannel(db *sql.DB, name string) (*models.Channel, error) {
 	return &channel, nil
 }
 
-func InsertChannel(db *sql.DB, channel models.Channel) error {
-	_, err := db.Exec(`
-		INSERT INTO channels (name, time_zone)
-		VALUES (?, ?)
-		ON DUPLICATE KEY UPDATE
-			time_zone = VALUES(time_zone)
-		`,
-		channel.Name,
-		channel.TimeZone,
-	)
+func InsertChannel(db *sql.DB, dialect Dialect, channel models.Channel) error {
+	var query string
+	if dialect == DialectPostgres {
+		query = `
+			INSERT INTO channels (name, time_zone)
+			VALUES (?, ?)
+			ON CONFLICT (name) DO UPDATE SET
+				time_zone = EXCLUDED.time_zone
+			`
+	} else {
+		query = `
+			INSERT INTO channels (name, time_zone)
+			VALUES (?, ?)
+			ON DUPLICATE KEY UPDATE
+				time_zone = VALUES(time_zone)
+			`
+	}
+	_, err := db.Exec(dialect.Rebind(query), channel.Name, channel.TimeZone)
 	if err != nil {
 		return fmt.Errorf("insert channel: execute query: %w", err)
 	}
 	return nil
 }
 
-func DeleteChannel(db *sql.DB, name string) error {
-	_, err := db.Exec(`DELETE FROM channels WHERE name = ?`, name)
+func DeleteChannel(db *sql.DB, dialect Dialect, name string) error {
+	_, err := db.Exec(dialect.Rebind(`DELETE FROM channels WHERE name = ?`), name)
 	if err != nil {
 		return fmt.Errorf("delete channel: execute query: %w", err)
 	}

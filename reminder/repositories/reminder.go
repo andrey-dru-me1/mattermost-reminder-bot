@@ -3,7 +3,6 @@ package repositories
 import (
 	"database/sql"
 	"fmt"
-	"time"
 
 	"github.com/andrey-dru-me1/mattermost-reminder-bot/reminder/dtos"
 	"github.com/andrey-dru-me1/mattermost-reminder-bot/reminder/models"
@@ -17,8 +16,9 @@ type multiScanner interface {
 
 func extractReminderFromRow(row multiScanner) (*models.Reminder, error) {
 	var id int64
-	var name, rule, channel, message, createdAtString, modifiedAtString string
-	var owner sql.NullString
+	var name, rule, channel string
+	var owner, message sql.NullString
+	var createdAtRaw, modifiedAtRaw any
 
 	if err := row.Scan(
 		&id,
@@ -27,17 +27,17 @@ func extractReminderFromRow(row multiScanner) (*models.Reminder, error) {
 		&rule,
 		&channel,
 		&message,
-		&createdAtString,
-		&modifiedAtString,
+		&createdAtRaw,
+		&modifiedAtRaw,
 	); err != nil {
 		return nil, err
 	}
 
-	createdAt, err := time.Parse("2006-01-02 15:04:05", createdAtString)
+	createdAt, err := normalizeTimestamp(createdAtRaw)
 	if err != nil {
 		return nil, err
 	}
-	modifiedAt, err := time.Parse("2006-01-02 15:04:05", modifiedAtString)
+	modifiedAt, err := normalizeTimestamp(modifiedAtRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -48,15 +48,15 @@ func extractReminderFromRow(row multiScanner) (*models.Reminder, error) {
 		Name:       name,
 		Rule:       rule,
 		Channel:    channel,
-		Message:    message,
+		Message:    message.String,
 		CreatedAt:  createdAt,
 		ModifiedAt: modifiedAt,
 	}, nil
 }
 
-func GetReminder(db *sql.DB, reminderID int64) (*models.Reminder, error) {
+func GetReminder(db *sql.DB, dialect Dialect, reminderID int64) (*models.Reminder, error) {
 	row := db.QueryRow(
-		"SELECT "+reminderCols+" FROM reminders WHERE id = ?",
+		dialect.Rebind("SELECT "+reminderCols+" FROM reminders WHERE id = ?"),
 		reminderID,
 	)
 
@@ -68,7 +68,7 @@ func GetReminder(db *sql.DB, reminderID int64) (*models.Reminder, error) {
 	return reminder, nil
 }
 
-func GetReminders(db *sql.DB) ([]models.Reminder, error) {
+func GetReminders(db *sql.DB, dialect Dialect) ([]models.Reminder, error) {
 	rows, err := db.Query(
 		"SELECT " + reminderCols + " FROM reminders",
 	)
@@ -96,15 +96,16 @@ func GetReminders(db *sql.DB) ([]models.Reminder, error) {
 
 func GetRemindersBy(
 	db *sql.DB,
+	dialect Dialect,
 	column string,
 	value string,
 ) ([]models.Reminder, error) {
 	rows, err := db.Query(
-		fmt.Sprintf(
+		dialect.Rebind(fmt.Sprintf(
 			"SELECT %s FROM reminders WHERE %s = ?",
 			reminderCols,
 			column,
-		),
+		)),
 		value,
 	)
 	if err != nil {
@@ -131,21 +132,23 @@ func GetRemindersBy(
 
 func GetRemindersByChannel(
 	db *sql.DB,
+	dialect Dialect,
 	channel string,
 ) ([]models.Reminder, error) {
-	return GetRemindersBy(db, "channel", channel)
+	return GetRemindersBy(db, dialect, "channel", channel)
 }
 
 func GetRemindersByUser(
 	db *sql.DB,
+	dialect Dialect,
 	user string,
 ) ([]models.Reminder, error) {
-	return GetRemindersBy(db, "owner", user)
+	return GetRemindersBy(db, dialect, "owner", user)
 }
 
-func UpdateReminderOwner(db *sql.DB, reminderID int64, userName string) error {
+func UpdateReminderOwner(db *sql.DB, dialect Dialect, reminderID int64, userName string) error {
 	res, err := db.Exec(
-		`UPDATE reminders SET owner = ? WHERE id = ?`,
+		dialect.Rebind(`UPDATE reminders SET owner = ? WHERE id = ?`),
 		userName,
 		reminderID,
 	)
@@ -165,7 +168,23 @@ func UpdateReminderOwner(db *sql.DB, reminderID int64, userName string) error {
 	return nil
 }
 
-func CreateReminder(db *sql.DB, req dtos.ReminderDTO) (int64, error) {
+func CreateReminder(db *sql.DB, dialect Dialect, req dtos.ReminderDTO) (int64, error) {
+	if dialect == DialectPostgres {
+		var id int64
+		err := db.QueryRow(
+			dialect.Rebind(`INSERT INTO reminders (name, owner, rule, channel, message) VALUES (?, ?, ?, ?, ?) RETURNING id`),
+			req.Name,
+			req.Owner,
+			req.Rule,
+			req.Channel,
+			req.Message,
+		).Scan(&id)
+		if err != nil {
+			return 0, err
+		}
+		return id, nil
+	}
+
 	res, err := db.Exec(
 		`INSERT INTO reminders (name, owner, rule, channel, message) VALUES (?, ?, ?, ?, ?)`,
 		req.Name,
@@ -186,8 +205,8 @@ func CreateReminder(db *sql.DB, req dtos.ReminderDTO) (int64, error) {
 	return lastInsertID, nil
 }
 
-func DeleteReminder(db *sql.DB, reminderID int64) error {
-	res, err := db.Exec(`DELETE FROM reminders WHERE id = ?`, reminderID)
+func DeleteReminder(db *sql.DB, dialect Dialect, reminderID int64) error {
+	res, err := db.Exec(dialect.Rebind(`DELETE FROM reminders WHERE id = ?`), reminderID)
 	if err != nil {
 		return err
 	}

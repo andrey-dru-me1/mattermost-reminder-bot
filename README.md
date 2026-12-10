@@ -18,6 +18,7 @@ This `README` is also available on other languages: [Русский](./README.ru
     - [Location](#location)
     - [Webhook](#webhook)
     - [Examples](#examples)
+    - [Delivery](#delivery)
   - [Configuration](#configuration)
     - [.env file](#env-file)
     - [Container description](#container-description)
@@ -147,18 +148,67 @@ Command will create a reminder that triggers at 9:00, 12:00, 15:00 and 18:00 eve
 /reminder add "Repeatedly reminder" "0 9-18/3 * * MON,THU"
 ```
 
+### Delivery
+
+Due reminders are delivered by a ticker inside the `reminder` container itself — no external poller or scheduler is required. The ticker interval is configured with `DELIVERY_INTERVAL` (Go duration format, default `1m`; `0` disables the ticker). The first run happens one interval after startup.
+
+Delivery requires `MM_HOOK_BASE`, the Mattermost incoming-webhook base URL reachable from the bot container (for example `http://mattermost:8065/hooks`, where the host is the Mattermost container/service name). Without it, ticker runs log an error and the manual trigger returns `503`.
+
+Each run processes due reminders sequentially:
+
+- a reminder without a webhook (ownerless) is skipped, logged once per id per process, and is **not** acknowledged, so it stays pending and can be delivered once the owner sets a webhook;
+- a successful webhook POST (HTTP 200) acknowledges the reminder immediately;
+- failures are not acknowledged and are retried on the next tick.
+
+You can also trigger a delivery run manually (intended for localhost/ops use; the endpoint is unauthenticated, like the existing triggered-reminders endpoints):
+
+```bash
+curl -fsS -X POST http://localhost:8080/internal/deliver-triggered
+```
+
+It returns `200` with `{checked, sent[], skipped_no_webhook[], failed[]}` (individual failures are reported in `failed` and retried later), `409` if a delivery run is already in progress, and `503` if `MM_HOOK_BASE` is not configured.
+
+The existing external poller protocol (`GET`/`POST /reminders/triggered`) is retained for compatibility with deployments using the separate `poller` service or another external poller. Do not run an external poller alongside the in-bot ticker, or reminders will be delivered twice.
+
+Health endpoints:
+
+- `GET /healthcheck` — shallow liveness check (process is serving); used by the Docker `HEALTHCHECK`.
+- `GET /readyz` — readiness check for operators and deploy smoke tests: database ping plus delivery-ticker freshness (last run within `2 × DELIVERY_INTERVAL`). Body: `{"db":"ok|down","delivery":"ok|stale|disabled"}`. Docker does not probe this endpoint, and a Mattermost outage does not fail readiness (failed deliveries are retried on later ticks).
+
 ## Configuration
 
-Database: MySQL
+Database: MySQL or PostgreSQL, selected by a single `DATABASE_URL` connection string (see below). The legacy discrete MySQL variables remain as a deprecated fallback.
 
 ### .env file
 
-- `MYSQL_USER`
-- `MYSQL_PASSWORD`
-- `DB_HOST` - DataBase Host - host to access database, defaults to `db` service
-- `DB_PORT` - DataBase Port - mysql default is `3306`, but you can change it here
-- `DB_NAME` - DataBase Name - default is `reminders`, but if you want to use another name, you should rename it here
+- `DATABASE_URL` - database connection string; the scheme selects the dialect: `postgres://`/`postgresql://` for PostgreSQL (query params such as `?sslmode=require` are passed through, giving TLS-capable connections) or `mysql://` for MySQL. Percent-encode special characters in the password. When set, it takes precedence over the legacy variables below
+- `MYSQL_USER` - deprecated legacy fallback, used only when `DATABASE_URL` is unset
+- `MYSQL_PASSWORD` - deprecated legacy fallback, used only when `DATABASE_URL` is unset
+- `DB_HOST` - deprecated legacy fallback - DataBase Host - host to access database, defaults to `db` service
+- `DB_PORT` - deprecated legacy fallback - DataBase Port - mysql default is `3306`, but you can change it here
+- `DB_NAME` - deprecated legacy fallback - DataBase Name - default is `reminders`, but if you want to use another name, you should rename it here
 - `MM_SC_TOKEN` - MatterMost Slash Command Token - token that you receive after [creating slash command](https://developers.mattermost.com/integrate/slash-commands/custom/)
+- `MM_HOOK_BASE` - Mattermost incoming-webhook base URL for in-bot delivery (for example `http://mattermost:8065/hooks`); the host is the Mattermost container/service name reachable from the bot
+- `DELIVERY_INTERVAL` - in-bot delivery ticker interval (Go duration format, default `1m`; `0` disables the ticker, see [Delivery](#delivery))
+
+#### PostgreSQL
+
+Set `DATABASE_URL=postgres://user:password@db:5432/reminders?sslmode=require` on the `reminder` service and provide a Postgres service instead of (or in addition to) MySQL, for example:
+
+```yaml
+services:
+   db:
+      image: postgres:16
+      environment:
+         POSTGRES_USER: reminders
+         POSTGRES_PASSWORD: XXXXXX
+         POSTGRES_DB: reminders
+   reminder:
+      environment:
+         DATABASE_URL: postgres://reminders:XXXXXX@db:5432/reminders?sslmode=require
+```
+
+The shipped `docker-compose.yaml` keeps MySQL `db` as the default. Switching dialects always means a fresh schema (the bot creates it on first boot) plus a separate data export/import — there is no in-place conversion.
 
 ### Container description
 
@@ -167,14 +217,17 @@ Database: MySQL
    2. `MYSQL_PASSWORD`
    3. `MYSQL_DATABASE` == `DB_NAME`
 2. `reminder` - server with the main logic which handles a mattermost slash commands and provides useful API endpoints, also runs migrations
-   1. `MYSQL_USER`
-   2. `MYSQL_PASSWORD`
-   3. `DB_HOST`
-   4. `DB_PORT`
-   5. `DB_NAME`
-   6. `MM_SC_TOKEN` - to verify the server attempting to use this command
-   7. `DEFAULT_TZ` - Default Time Zone
-3. `poller` - simple service that periodically polls the `reminder` container for reminds and sends them to a corresponding mattermost channel using webhook
+   1. `DATABASE_URL` - database connection string selecting the dialect (preferred)
+   2. `MYSQL_USER` - deprecated legacy fallback (only when `DATABASE_URL` is unset)
+   3. `MYSQL_PASSWORD` - deprecated legacy fallback (only when `DATABASE_URL` is unset)
+   4. `DB_HOST` - deprecated legacy fallback (only when `DATABASE_URL` is unset)
+   5. `DB_PORT` - deprecated legacy fallback (only when `DATABASE_URL` is unset)
+   6. `DB_NAME` - deprecated legacy fallback (only when `DATABASE_URL` is unset)
+   7. `MM_SC_TOKEN` - to verify the server attempting to use this command
+   8. `DEFAULT_TZ` - Default Time Zone
+   9. `MM_HOOK_BASE` - Mattermost webhook base URL for in-bot delivery (see [Delivery](#delivery))
+   10. `DELIVERY_INTERVAL` - in-bot delivery ticker interval (`0` disables the ticker)
+3. `poller` - optional simple service that periodically polls the `reminder` container for reminds and sends them to a corresponding mattermost channel using webhook. The `reminder` container can also deliver reminders itself via its in-bot ticker (see [Delivery](#delivery)); do not run both at the same time.
    1. `POLL_PERIOD` - a time period for `poller` service to poll `reminder` service. Unit suffix are used: `2h45m` stands for 2 hours 45 minutes
 4. `test_mm` test profile - container that holds a test local mattermost server
 
@@ -182,7 +235,7 @@ Database: MySQL
 
 Migrations could be done using [this](https://github.com/golang-migrate/migrate) tool.
 
-To install it, run:
+To install it, run (add the `postgres` tag instead of — or in addition to — `mysql` for PostgreSQL):
 
 ```bash
 go install -tags 'mysql' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
@@ -205,11 +258,19 @@ Notice that migrations run automatically when the reminder container starts, so 
 To run migrations manually:
 
 ```bash
-migrate -database 'mysql://MYSQL_USER:MYSQL_PASSWORD@tcp(HOST:PORT)/NAME' -source file://migrations up
+migrate -database 'mysql://MYSQL_USER:MYSQL_PASSWORD@tcp(HOST:PORT)/NAME' -source file://migrations/mysql up
 ```
 
 All the uppercased from the command above you specify in your `.env` file. Using `.env.example` you get:
 
 ```bash
-migrate -database 'mysql://reminders:XXXXXX@tcp(db:3306)/reminders' -source file://migrations up
+migrate -database 'mysql://reminders:XXXXXX@tcp(db:3306)/reminders' -source file://migrations/mysql up
 ```
+
+For PostgreSQL (install with `-tags 'postgres'` as noted above):
+
+```bash
+migrate -database 'postgres://USER:PASSWORD@HOST:5432/NAME?sslmode=require' -source file://migrations/postgres up
+```
+
+Switching dialects means a fresh schema plus data export/import, not an in-place conversion.

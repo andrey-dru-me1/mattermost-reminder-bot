@@ -60,7 +60,7 @@ func (s *TestSuite) SetupSuite() {
 	s.Require().NoError(err, "failed to initiate migrate driver")
 
 	migrateInstance, err := migrate.NewWithDatabaseInstance(
-		"file://"+filepath.Join("..", "..", "migrations"),
+		"file://"+filepath.Join("..", "..", "migrations", "mysql"),
 		"mysql",
 		driver,
 	)
