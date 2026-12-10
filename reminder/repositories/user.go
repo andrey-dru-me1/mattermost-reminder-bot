@@ -7,7 +7,7 @@ import (
 	"github.com/andrey-dru-me1/mattermost-reminder-bot/reminder/models"
 )
 
-func GetUsers(db *sql.DB) ([]models.User, error) {
+func GetUsers(db *sql.DB, dialect Dialect) ([]models.User, error) {
 	rows, err := db.Query(`SELECT name, webhook FROM users`)
 	if err != nil {
 		return nil, fmt.Errorf("get users: execute query: %w", err)
@@ -28,9 +28,9 @@ func GetUsers(db *sql.DB) ([]models.User, error) {
 	return users, nil
 }
 
-func GetUser(db *sql.DB, name string) (models.User, error) {
+func GetUser(db *sql.DB, dialect Dialect, name string) (models.User, error) {
 	row := db.QueryRow(
-		`SELECT name, webhook FROM users WHERE name = ?`,
+		dialect.Rebind(`SELECT name, webhook FROM users WHERE name = ?`),
 		name,
 	)
 
@@ -42,24 +42,32 @@ func GetUser(db *sql.DB, name string) (models.User, error) {
 	return user, nil
 }
 
-func InsertUser(db *sql.DB, user models.User) error {
-	_, err := db.Exec(`
-		INSERT INTO users (name, webhook)
-		VALUES (?, ?)
-		ON DUPLICATE KEY UPDATE
-			webhook = VALUES(webhook)
-	`,
-		user.Name,
-		user.Webhook,
-	)
+func InsertUser(db *sql.DB, dialect Dialect, user models.User) error {
+	var query string
+	if dialect == DialectPostgres {
+		query = `
+			INSERT INTO users (name, webhook)
+			VALUES (?, ?)
+			ON CONFLICT (name) DO UPDATE SET
+				webhook = EXCLUDED.webhook
+		`
+	} else {
+		query = `
+			INSERT INTO users (name, webhook)
+			VALUES (?, ?)
+			ON DUPLICATE KEY UPDATE
+				webhook = VALUES(webhook)
+		`
+	}
+	_, err := db.Exec(dialect.Rebind(query), user.Name, user.Webhook)
 	if err != nil {
 		return fmt.Errorf("insert user: execute query: %w", err)
 	}
 	return nil
 }
 
-func DeleteUser(db *sql.DB, name string) error {
-	_, err := db.Exec(`DELETE FROM users WHERE name = ?`, name)
+func DeleteUser(db *sql.DB, dialect Dialect, name string) error {
+	_, err := db.Exec(dialect.Rebind(`DELETE FROM users WHERE name = ?`), name)
 	if err != nil {
 		return fmt.Errorf("delete user: execute query: %w", err)
 	}

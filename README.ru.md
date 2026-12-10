@@ -182,18 +182,38 @@ curl -fsS -X POST http://localhost:8080/internal/deliver-triggered
 
 ## Конфигурация
 
-База данных: MySQL
+База данных: MySQL или PostgreSQL, выбирается одной строкой подключения `DATABASE_URL` (см. ниже). Старые отдельные переменные MySQL остаются как устаревший запасной вариант.
 
 ### .env файл
 
-- `MYSQL_USER`
-- `MYSQL_PASSWORD`
-- `DB_HOST` - DataBase Host - хост для доступа к базе данных, по умолчанию используется `db` сервис
-- `DB_PORT` - DataBase Port - порт mysql по умолчанию - `3306` - но вы можете поменять его здесь
-- `DB_NAME` - DataBase Name - `reminders` по умаолчанию, но вы можете изменить название базы данных исходя из ваших нужд
+- `DATABASE_URL` - строка подключения к базе данных; схема выбирает диалект: `postgres://`/`postgresql://` для PostgreSQL (параметры запроса, например `?sslmode=require`, пробрасываются и дают соединения с TLS) или `mysql://` для MySQL. Специальные символы в пароле нужно percent-кодировать. Если задана, имеет приоритет над старыми переменными ниже
+- `MYSQL_USER` - устаревший запасной вариант, используется только если `DATABASE_URL` не задана
+- `MYSQL_PASSWORD` - устаревший запасной вариант, используется только если `DATABASE_URL` не задана
+- `DB_HOST` - устаревший запасной вариант - DataBase Host - хост для доступа к базе данных, по умолчанию используется `db` сервис
+- `DB_PORT` - устаревший запасной вариант - DataBase Port - порт mysql по умолчанию - `3306` - но вы можете поменять его здесь
+- `DB_NAME` - устаревший запасной вариант - DataBase Name - `reminders` по умаолчанию, но вы можете изменить название базы данных исходя из ваших нужд
 - `MM_SC_TOKEN` - MatterMost Slash Command Token - токен, которые вы получаете по выполнении [создания слеш-команды](https://developers.mattermost.com/integrate/slash-commands/custom/)
 - `MM_HOOK_BASE` - базовый URL входящих вебхуков Mattermost для встроенной доставки (например, `http://mattermost:8065/hooks`); хост — имя контейнера/сервиса Mattermost, доступное из бота
 - `DELIVERY_INTERVAL` - интервал встроенного таймера доставки (формат длительности Go, по умолчанию `1m`; `0` отключает таймер, см. [Доставка](#доставка))
+
+#### PostgreSQL
+
+Задайте `DATABASE_URL=postgres://user:password@db:5432/reminders?sslmode=require` для сервиса `reminder` и предоставьте сервис Postgres вместо (или в дополнение к) MySQL, например:
+
+```yaml
+services:
+   db:
+      image: postgres:16
+      environment:
+         POSTGRES_USER: reminders
+         POSTGRES_PASSWORD: XXXXXX
+         POSTGRES_DB: reminders
+   reminder:
+      environment:
+         DATABASE_URL: postgres://reminders:XXXXXX@db:5432/reminders?sslmode=require
+```
+
+В поставляемом `docker-compose.yaml` по умолчанию остаётся MySQL `db`. Смена диалекта всегда означает свежую схему (бот создаёт её при первом запуске) и отдельный экспорт/импорт данных — преобразования на месте нет.
 
 ### Описание контейнеров
 
@@ -202,15 +222,16 @@ curl -fsS -X POST http://localhost:8080/internal/deliver-triggered
    2. `MYSQL_PASSWORD`
    3. `MYSQL_DATABASE` == `DB_NAME`
 2. `reminder` - сервер с основной логикой бота, который обрабатывает слеш-команды из Mattermost, предоставляет полезные API-эндпоинты для работы с напоминалками, а также выполняет миграции базы данных
-   1. `MYSQL_USER`
-   2. `MYSQL_PASSWORD`
-   3. `DB_HOST`
-   4. `DB_PORT`
-   5. `DB_NAME`
-   6. `MM_SC_TOKEN` - с помощью этого токена осуществляется авторизация клиента Mattermost
-   7. `DEFAULT_TZ` - Default Time Zone - часовой пояс по умолчанию
-   8. `MM_HOOK_BASE` - базовый URL вебхуков Mattermost для встроенной доставки (см. [Доставка](#доставка))
-   9. `DELIVERY_INTERVAL` - интервал встроенного таймера доставки (`0` отключает таймер)
+   1. `DATABASE_URL` - строка подключения к базе данных, выбирающая диалект (предпочтительно)
+   2. `MYSQL_USER` - устаревший запасной вариант (только если `DATABASE_URL` не задана)
+   3. `MYSQL_PASSWORD` - устаревший запасной вариант (только если `DATABASE_URL` не задана)
+   4. `DB_HOST` - устаревший запасной вариант (только если `DATABASE_URL` не задана)
+   5. `DB_PORT` - устаревший запасной вариант (только если `DATABASE_URL` не задана)
+   6. `DB_NAME` - устаревший запасной вариант (только если `DATABASE_URL` не задана)
+   7. `MM_SC_TOKEN` - с помощью этого токена осуществляется авторизация клиента Mattermost
+   8. `DEFAULT_TZ` - Default Time Zone - часовой пояс по умолчанию
+   9. `MM_HOOK_BASE` - базовый URL вебхуков Mattermost для встроенной доставки (см. [Доставка](#доставка))
+   10. `DELIVERY_INTERVAL` - интервал встроенного таймера доставки (`0` отключает таймер)
 3. `poller` - необязательный простой сервис, который периодически опрашивает `reminder`-сервис на предмет новых напоминаний, а затем шлёт их в соответствующие каналы Mattermost через webhook. Контейнер `reminder` также может доставлять напоминания сам с помощью встроенного таймера (см. [Доставка](#доставка)); не запускайте оба варианта одновременно.
    1. `POLL_PERIOD` - указывает период для опроса `poller`-сервисом `reminder`-сервиса. Задаётся с использованием суффиксов (`2h45m` значит 2 часа 45 минут)
 4. `test_mm` в тестовом профиле - контейнер, который содержит локальный Mattermost для тестирования
@@ -219,7 +240,7 @@ curl -fsS -X POST http://localhost:8080/internal/deliver-triggered
 
 Миграции выполняются с использованием [этого](https://github.com/golang-migrate/migrate) инструмента.
 
-Для его установки выполните:
+Для его установки выполните (для PostgreSQL добавьте тег `postgres` вместо — или в дополнение к — `mysql`):
 
 ```bash
 go install -tags 'mysql' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
@@ -242,11 +263,19 @@ migrate create -ext sql -dir migrations -seq MIGRATION_NAME
 Выполнение миграции вручную:
 
 ```bash
-migrate -database 'mysql://MYSQL_USER:MYSQL_PASSWORD@tcp(HOST:PORT)/NAME' -source file://migrations up
+migrate -database 'mysql://MYSQL_USER:MYSQL_PASSWORD@tcp(HOST:PORT)/NAME' -source file://migrations/mysql up
 ```
 
 Все значения выше, указанные верхним регистром, вы задаёте в `.env` файле. При использовании `.env.example` вы получите:
 
 ```bash
-migrate -database 'mysql://reminders:XXXXXX@tcp(db:3306)/reminders' -source file://migrations up
+migrate -database 'mysql://reminders:XXXXXX@tcp(db:3306)/reminders' -source file://migrations/mysql up
 ```
+
+Для PostgreSQL (установите с `-tags 'postgres'`, как указано выше):
+
+```bash
+migrate -database 'postgres://USER:PASSWORD@HOST:5432/NAME?sslmode=require' -source file://migrations/postgres up
+```
+
+Смена диалекта означает свежую схему и экспорт/импорт данных, а не преобразование на месте.

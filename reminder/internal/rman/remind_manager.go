@@ -28,17 +28,27 @@ type defaultRemindManager struct {
 	reminds         *syncmap.Map[int64, models.Remind]
 	defaultLocation *time.Location
 	db              *sql.DB
+	dialect         repositories.Dialect
 }
 
 func New(
 	db *sql.DB,
 	defaultLocation *time.Location,
 ) RemindManager {
+	return NewWithDialect(db, defaultLocation, repositories.DialectMySQL)
+}
+
+func NewWithDialect(
+	db *sql.DB,
+	defaultLocation *time.Location,
+	dialect repositories.Dialect,
+) RemindManager {
 	return &defaultRemindManager{
 		cancels:         syncmap.New[int64, chan<- bool](),
 		completes:       syncmap.New[int64, chan<- bool](),
 		reminds:         syncmap.New[int64, models.Remind](),
 		db:              db,
+		dialect:         dialect,
 		defaultLocation: defaultLocation,
 	}
 }
@@ -147,7 +157,7 @@ func (rm *defaultRemindManager) generateReminds(
 
 	for {
 		now := time.Now().In(rm.defaultLocation)
-		if channel, err := repositories.GetChannel(rm.db, reminder.Channel); err == nil {
+		if channel, err := repositories.GetChannel(rm.db, rm.dialect, reminder.Channel); err == nil {
 			if loc, err := time.LoadLocation(channel.TimeZone); err == nil {
 				now = now.In(loc)
 			} else {
@@ -165,7 +175,7 @@ func (rm *defaultRemindManager) generateReminds(
 		nextTime := expr.Next(now).UTC()
 		if nextTime.IsZero() {
 			rm.RemoveReminders(reminder.ID)
-			repositories.DeleteReminder(rm.db, reminder.ID)
+			repositories.DeleteReminder(rm.db, rm.dialect, reminder.ID)
 			return
 		}
 
@@ -199,7 +209,7 @@ func (rm *defaultRemindManager) reminderToRemind(
 	}
 
 	if reminder.Owner.Valid {
-		user, err := repositories.GetUser(rm.db, reminder.Owner.String)
+		user, err := repositories.GetUser(rm.db, rm.dialect, reminder.Owner.String)
 		if err == nil && user.Webhook.Valid {
 			remind.Webhook = user.Webhook.String
 		}
