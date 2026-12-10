@@ -18,6 +18,7 @@ This `README` is also available on other languages: [Русский](./README.ru
     - [Location](#location)
     - [Webhook](#webhook)
     - [Examples](#examples)
+    - [Delivery](#delivery)
   - [Configuration](#configuration)
     - [.env file](#env-file)
     - [Container description](#container-description)
@@ -147,6 +148,33 @@ Command will create a reminder that triggers at 9:00, 12:00, 15:00 and 18:00 eve
 /reminder add "Repeatedly reminder" "0 9-18/3 * * MON,THU"
 ```
 
+### Delivery
+
+Due reminders are delivered by a ticker inside the `reminder` container itself — no external poller or scheduler is required. The ticker interval is configured with `DELIVERY_INTERVAL` (Go duration format, default `1m`; `0` disables the ticker). The first run happens one interval after startup.
+
+Delivery requires `MM_HOOK_BASE`, the Mattermost incoming-webhook base URL reachable from the bot container (for example `http://mattermost:8065/hooks`, where the host is the Mattermost container/service name). Without it, ticker runs log an error and the manual trigger returns `503`.
+
+Each run processes due reminders sequentially:
+
+- a reminder without a webhook (ownerless) is skipped, logged once per id per process, and is **not** acknowledged, so it stays pending and can be delivered once the owner sets a webhook;
+- a successful webhook POST (HTTP 200) acknowledges the reminder immediately;
+- failures are not acknowledged and are retried on the next tick.
+
+You can also trigger a delivery run manually (intended for localhost/ops use; the endpoint is unauthenticated, like the existing triggered-reminders endpoints):
+
+```bash
+curl -fsS -X POST http://localhost:8080/internal/deliver-triggered
+```
+
+It returns `200` with `{checked, sent[], skipped_no_webhook[], failed[]}` (individual failures are reported in `failed` and retried later), `409` if a delivery run is already in progress, and `503` if `MM_HOOK_BASE` is not configured.
+
+The existing external poller protocol (`GET`/`POST /reminders/triggered`) is retained for compatibility with deployments using the separate `poller` service or another external poller. Do not run an external poller alongside the in-bot ticker, or reminders will be delivered twice.
+
+Health endpoints:
+
+- `GET /healthcheck` — shallow liveness check (process is serving); used by the Docker `HEALTHCHECK`.
+- `GET /readyz` — readiness check for operators and deploy smoke tests: database ping plus delivery-ticker freshness (last run within `2 × DELIVERY_INTERVAL`). Body: `{"db":"ok|down","delivery":"ok|stale|disabled"}`. Docker does not probe this endpoint, and a Mattermost outage does not fail readiness (failed deliveries are retried on later ticks).
+
 ## Configuration
 
 Database: MySQL
@@ -159,6 +187,8 @@ Database: MySQL
 - `DB_PORT` - DataBase Port - mysql default is `3306`, but you can change it here
 - `DB_NAME` - DataBase Name - default is `reminders`, but if you want to use another name, you should rename it here
 - `MM_SC_TOKEN` - MatterMost Slash Command Token - token that you receive after [creating slash command](https://developers.mattermost.com/integrate/slash-commands/custom/)
+- `MM_HOOK_BASE` - Mattermost incoming-webhook base URL for in-bot delivery (for example `http://mattermost:8065/hooks`); the host is the Mattermost container/service name reachable from the bot
+- `DELIVERY_INTERVAL` - in-bot delivery ticker interval (Go duration format, default `1m`; `0` disables the ticker, see [Delivery](#delivery))
 
 ### Container description
 
@@ -174,7 +204,9 @@ Database: MySQL
    5. `DB_NAME`
    6. `MM_SC_TOKEN` - to verify the server attempting to use this command
    7. `DEFAULT_TZ` - Default Time Zone
-3. `poller` - simple service that periodically polls the `reminder` container for reminds and sends them to a corresponding mattermost channel using webhook
+   8. `MM_HOOK_BASE` - Mattermost webhook base URL for in-bot delivery (see [Delivery](#delivery))
+   9. `DELIVERY_INTERVAL` - in-bot delivery ticker interval (`0` disables the ticker)
+3. `poller` - optional simple service that periodically polls the `reminder` container for reminds and sends them to a corresponding mattermost channel using webhook. The `reminder` container can also deliver reminders itself via its in-bot ticker (see [Delivery](#delivery)); do not run both at the same time.
    1. `POLL_PERIOD` - a time period for `poller` service to poll `reminder` service. Unit suffix are used: `2h45m` stands for 2 hours 45 minutes
 4. `test_mm` test profile - container that holds a test local mattermost server
 
